@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import os
@@ -911,6 +912,37 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
         )
 
     @classmethod
+    def _setup_from_saved_registry(
+        cls,
+        adata: AnnOrMuData | None,
+        registry: dict,
+        var_names: np.ndarray | dict[str, np.ndarray],
+        allowed_classes_names_list: list[str] | None = None,
+    ) -> None:
+        """Check a saved model's registry is this class's, and set ``adata`` up as the saved model was."""
+        if _MODEL_NAME_KEY in registry and (
+            registry[_MODEL_NAME_KEY] != cls.__name__
+            and registry[_MODEL_NAME_KEY] not in (allowed_classes_names_list or [])
+        ):
+            raise ValueError("It appears you are loading a model from a different class.")
+
+        # Calling ``setup_anndata`` method with the original arguments passed into
+        # the saved model. This enables simple backwards compatibility in the case of
+        # newly introduced fields or parameters.
+        if adata:
+            if _SETUP_ARGS_KEY not in registry:
+                raise ValueError(
+                    "Saved model does not contain original setup inputs. "
+                    "Cannot load the original setup."
+                )
+            _validate_var_names(adata, var_names)
+            method_name = registry.get(_SETUP_METHOD_NAME, "setup_anndata")
+            if method_name != "setup_datamodule":
+                getattr(cls, method_name)(
+                    adata, source_registry=registry, **registry[_SETUP_ARGS_KEY]
+                )
+
+    @classmethod
     @devices_dsp.dedent
     def load(
         cls,
@@ -980,27 +1012,7 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
         adata = new_adata if new_adata is not None else adata
 
         registry = attr_dict.pop("registry_")
-        if _MODEL_NAME_KEY in registry and (
-            registry[_MODEL_NAME_KEY] != cls.__name__
-            and registry[_MODEL_NAME_KEY] not in (allowed_classes_names_list or [])
-        ):
-            raise ValueError("It appears you are loading a model from a different class.")
-
-        # Calling ``setup_anndata`` method with the original arguments passed into
-        # the saved model. This enables simple backwards compatibility in the case of
-        # newly introduced fields or parameters.
-        if adata:
-            if _SETUP_ARGS_KEY not in registry:
-                raise ValueError(
-                    "Saved model does not contain original setup inputs. "
-                    "Cannot load the original setup."
-                )
-            _validate_var_names(adata, var_names)
-            method_name = registry.get(_SETUP_METHOD_NAME, "setup_anndata")
-            if method_name != "setup_datamodule":
-                getattr(cls, method_name)(
-                    adata, source_registry=registry, **registry[_SETUP_ARGS_KEY]
-                )
+        cls._setup_from_saved_registry(adata, registry, var_names, allowed_classes_names_list)
 
         model = _initialize_model(cls, adata, registry, attr_dict, datamodule)
         if datamodule is not None:
@@ -1076,6 +1088,95 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
                         "with minified adata"
                     )
             model._validate_anndata(adata)
+        return model
+
+    @dependencies("modelbinder")
+    def save_pretrained(self, path: str | os.PathLike, *, overwrite: bool = False) -> None:
+        """Save the model to a folder in the Hugging Face Hub layout.
+
+        The folder holds ``config.json`` (the model's init parameters and ``setup_anndata``
+        registry), ``module/model.safetensors`` (the module's weights) and a ``README.md``.
+        Nothing is pickled. Upload it with :meth:`huggingface_hub.HfApi.upload_folder` and load it
+        with :meth:`from_pretrained`. The training history and data splits are not saved.
+
+        Parameters
+        ----------
+        path
+            Folder to save to.
+        overwrite
+            Overwrite a model already saved in ``path``.
+        """
+        from scvi.model.base._pretrained import ModelConfig
+        from scvi.module.base import PyroBaseModuleClass
+
+        method_name = self.registry.get(_SETUP_METHOD_NAME, "setup_anndata")
+        if method_name != "setup_anndata" or isinstance(self.module, PyroBaseModuleClass):
+            raise NotImplementedError(
+                f"save_pretrained supports models set up with setup_anndata and a torch module; "
+                f"use save for this {type(self).__name__}."
+            )
+        ModelConfig.from_model(self).save_folder(
+            path, {"module": self.module}, overwrite=overwrite
+        )
+
+    @classmethod
+    @dependencies("modelbinder")
+    @devices_dsp.dedent
+    def from_pretrained(
+        cls,
+        path_or_repo_id: str | os.PathLike,
+        adata: AnnData | None = None,
+        *,
+        subfolder: str | None = None,
+        revision: str | None = None,
+        accelerator: str = "auto",
+        device: int | str = "auto",
+    ):
+        """Load a model saved with :meth:`save_pretrained`, from a folder or the Hugging Face Hub.
+
+        Parameters
+        ----------
+        path_or_repo_id
+            A local folder or a Hugging Face Hub repo ID (``"org/name"``).
+        adata
+            AnnData with the genes the model was trained on, set up here as the saved model was.
+            Without it, the model is loaded without data.
+        subfolder
+            Folder inside ``path_or_repo_id`` that holds the model.
+        revision
+            Branch, tag or commit of a Hub repo.
+        %(param_accelerator)s
+        %(param_device)s
+
+        Returns
+        -------
+        Model with loaded weights.
+        """
+        from modelbinder.pretrained import load_modules
+
+        from scvi.model.base._pretrained import ModelConfig
+
+        config, folder = ModelConfig.load_folder(
+            path_or_repo_id, revision=revision, subfolder=subfolder
+        )
+        _, _, device = parse_device_args(
+            accelerator=accelerator,
+            devices=device,
+            return_device="torch",
+            validate_single_device=True,
+        )
+        registry = copy.deepcopy(config.registry)
+        var_names = registry[_FIELD_REGISTRIES_KEY]["X"][_STATE_REGISTRY_KEY]["column_names"]
+        cls._setup_from_saved_registry(adata, registry, np.asarray(var_names))
+        attr_dict = {
+            "init_params_": copy.deepcopy(config.init_params),
+            "is_trained_": config.is_trained,
+        }
+        model = _initialize_model(cls, adata, registry, attr_dict, None)
+        model.module.on_load(model)
+        load_modules(folder, {"module": model.module})
+        model.to_device(device)
+        model.module.eval()
         return model
 
     @classmethod
