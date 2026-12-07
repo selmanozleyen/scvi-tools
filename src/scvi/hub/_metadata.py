@@ -26,6 +26,17 @@ if TYPE_CHECKING:
     from huggingface_hub import ModelCard
 
 
+def _read_saved_model(local_dir: str, map_location) -> tuple[dict, dict]:
+    """The init parameters and registry of a model saved with ``save`` or ``save_pretrained``."""
+    if os.path.isfile(os.path.join(local_dir, "config.json")):
+        from scvi.model.base._pretrained import ModelConfig
+
+        config, _ = ModelConfig.load_folder(local_dir)
+        return config.scvi_init_params(), config.scvi_registry()
+    attr_dict, _, _, _ = _load_saved_files(local_dir, load_adata=False, map_location=map_location)
+    return attr_dict["init_params_"], attr_dict["registry_"]
+
+
 def _infer_model_parent_module(model_cls_name: str) -> str:
     """Return the scvi-tools module that exposes ``model_cls_name``.
 
@@ -89,11 +100,9 @@ class HubMetadata:
         kwargs
             Additional keyword arguments to pass to the HubMetadata initializer.
         """
-        attr_dict, _, _, _ = _load_saved_files(
-            local_dir, load_adata=False, map_location=map_location
-        )
-        scvi_version = attr_dict["registry_"]["scvi_version"]
-        model_cls_name = attr_dict["registry_"]["model_name"]
+        _, registry = _read_saved_model(local_dir, map_location)
+        scvi_version = registry["scvi_version"]
+        model_cls_name = registry["model_name"]
         kwargs.setdefault("model_parent_module", _infer_model_parent_module(model_cls_name))
 
         return cls(
@@ -238,11 +247,7 @@ class HubModelCardHelper:
         kwargs
             Additional keyword arguments to pass to the HubModelCardHelper initializer.
         """
-        attr_dict, _, _, _ = _load_saved_files(
-            local_dir, load_adata=False, map_location=map_location
-        )
-        model_init_params = attr_dict["init_params_"]
-        registry = attr_dict["registry_"]
+        model_init_params, registry = _read_saved_model(local_dir, map_location)
         model_cls_name = registry["model_name"]
         scvi_version = registry["scvi_version"]
         model_setup_anndata_args = registry["setup_args"]

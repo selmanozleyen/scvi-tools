@@ -86,7 +86,7 @@ optional-dependencies.diagvi = [ "geomloss", "torch-geometric" ]
 # for files sharing or handling
 optional-dependencies.file-sharing = [ "fcswrite", "gdown", "pooch", "readfcs" ]
 # scvi.hub dependencies
-optional-dependencies.hub = [ "boto3", "dvc[s3]", "huggingface-hub", "requests" ]
+optional-dependencies.hub = [ "boto3", "dvc[s3]", "huggingface-hub", "modelbinder>=0.3.1", "requests" ]
 # for models interpretability
 optional-dependencies.interpretability = [ "captum", "decoupler", "shap" ]
 optional-dependencies.metal = [ "mlx", "mlx-metal", "torchaudio", "torchvision" ]
@@ -134,6 +134,8 @@ optional-dependencies.tutorials = [
 urls.Documentation = "https://docs.scvi-tools.org/"
 urls.Homepage = "https://scvi-tools.org"
 urls.Source = "https://github.com/scverse/scvi-tools"
+# modelbinder imports this to resolve `scvi.*` type ids in a config.json before scvi is imported.
+entry-points."modelbinder.components".scvi = "scvi.model.base._pretrained"
 
 [dependency-groups]
 dev = [

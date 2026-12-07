@@ -69,7 +69,9 @@ class HubModel:
     repo_name
         ID of the huggingface repo where this model is uploaded
     local_dir
-        Local directory where the data and pre-trained model reside.
+        Local directory where the data and pre-trained model reside, saved with
+        :meth:`~scvi.model.base.BaseModelClass.save` or
+        :meth:`~scvi.model.base.BaseModelClass.save_pretrained`.
     metadata
         Either an instance of :class:`~scvi.hub.HubMetadata` that contains the required metadata
         for this model, or a path to a file on disk where this metadata can be read from.
@@ -102,6 +104,7 @@ class HubModel:
         self._repo_name = repo_name
 
         self._model_path = f"{self._local_dir}/model.pt"
+        self._config_path = f"{self._local_dir}/config.json"  # from save_pretrained
         self._adata_path = f"{self._local_dir}/adata.h5ad"
         self._mudata_path = f"{self._local_dir}/mdata.h5mu"
         self._large_training_adata_path = f"{self._local_dir}/large_training_adata.h5ad"
@@ -305,7 +308,13 @@ class HubModel:
                 UserWarning,
                 stacklevel=settings.warnings_stacklevel,
             )
-        filenames = ["model.pt", _SCVI_HUB.METADATA_FILE_NAME]
+        # a model from save, or from save_pretrained
+        filenames = [
+            "model.pt",
+            "config.json",
+            "*/model.safetensors",
+            _SCVI_HUB.METADATA_FILE_NAME,
+        ]
         if pull_anndata:
             filenames.append("adata.h5ad")
             filenames.append("mdata.h5mu")
@@ -530,7 +539,8 @@ class HubModel:
             The data to load the model with, if not None. If None, we'll try to load the model
             using the data at ``self._adata_path``. If that file does not exist, we'll try to load
             the model using :meth:`~scvi.hub.HubModel.large_training_adata`. If that does not exist
-            either, we'll error out.
+            either, we'll error out, except for a model saved with
+            :meth:`~scvi.model.base.BaseModelClass.save_pretrained`, which loads without data.
         %(param_accelerator)s
         %(param_device)s
         """
@@ -538,7 +548,14 @@ class HubModel:
         # get the class name for this model (e.g., TOTALVI)
         model_cls_name = self.metadata.model_cls_name
         model_cls = _get_model_cls(self.metadata.model_parent_module, model_cls_name)
-        if (
+        if os.path.isfile(self._config_path):
+            adata = adata if adata is not None else self.adata
+            if adata is None:
+                adata = self.large_training_adata
+            self._model = model_cls.from_pretrained(
+                self._local_dir, adata, accelerator=accelerator, device=device
+            )
+        elif (
             adata is not None
             or os.path.isfile(self._adata_path)
             or os.path.isfile(self._mudata_path)
