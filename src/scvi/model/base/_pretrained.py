@@ -14,31 +14,23 @@ from scvi.data._constants import (
     _SCVI_UUID_KEY,
     _STATE_REGISTRY_KEY,
 )
-from scvi.data.fields import (
-    CategoricalJointObsField,
-    CategoricalObsField,
-    LayerField,
-    NumericalJointObsField,
-)
+from scvi.data.fields import CategoricalJointObsField, LayerField
 
 if TYPE_CHECKING:
     from scvi.model.base import BaseModelClass
 
-# the state-registry entries that the data fields keep as numpy arrays
-_ARRAY_KEYS = (
-    CategoricalObsField.CATEGORICAL_MAPPING_KEY,
-    LayerField.COLUMN_NAMES_KEY,
-    NumericalJointObsField.COLUMNS_KEY,
-)
+# the arrays that setup with a source registry copies into the new registry
+_COLUMN_NAMES = LayerField.COLUMN_NAMES_KEY
+_MAPPINGS = CategoricalJointObsField.MAPPINGS_KEY
 
 
-def _to_json(value: Any) -> Any:
-    """``value`` with numpy arrays and scalars as lists and Python scalars, tuples as lists."""
+def _to_json(value: Any, *, arrays: bool) -> Any:
+    """``value`` with numpy scalars as Python scalars, tuples (and ``arrays``) as lists."""
 
     def default(obj):
-        if isinstance(obj, np.ndarray | np.generic):
+        if isinstance(obj, np.generic) or (arrays and isinstance(obj, np.ndarray)):
             return obj.tolist()
-        raise TypeError(f"{obj!r} is not JSON; save this model with save instead.")
+        raise TypeError(f"A {type(obj).__name__} is not JSON; save this model with save instead.")
 
     return json.loads(json.dumps(value, default=default))
 
@@ -61,23 +53,23 @@ class ModelConfig(PretrainedConfig):
     def from_model(cls, model: "BaseModelClass") -> "ModelConfig":
         """The config of a model."""
         return cls(
-            init_params=_to_json(model.init_params_),
+            init_params=_to_json(model.init_params_, arrays=False),
             # an ID of the training AnnData, meaningless elsewhere
-            registry=_to_json({k: v for k, v in model.registry_.items() if k != _SCVI_UUID_KEY}),
+            registry=_to_json(
+                {k: v for k, v in model.registry_.items() if k != _SCVI_UUID_KEY}, arrays=True
+            ),
             is_trained=model.is_trained_,
         )
 
     def scvi_registry(self) -> dict:
         """The registry as the model keeps it, its arrays restored."""
         registry = copy.deepcopy(self.registry)
-        mappings = CategoricalJointObsField.MAPPINGS_KEY
         for field in registry[_FIELD_REGISTRIES_KEY].values():
             state = field[_STATE_REGISTRY_KEY]
-            for key in _ARRAY_KEYS:
-                if key in state:
-                    state[key] = _as_array(state[key])
-            if mappings in state:
-                state[mappings] = {k: _as_array(v) for k, v in state[mappings].items()}
+            if _COLUMN_NAMES in state:
+                state[_COLUMN_NAMES] = _as_array(state[_COLUMN_NAMES])
+            if _MAPPINGS in state:
+                state[_MAPPINGS] = {k: _as_array(v) for k, v in state[_MAPPINGS].items()}
         return registry
 
     def generate_model_card(self) -> str:

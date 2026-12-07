@@ -1,4 +1,5 @@
 import json
+import warnings
 
 import numpy as np
 import pytest
@@ -21,31 +22,51 @@ def _adata():
     return adata
 
 
-def _setup(adata, cls=SCVI):
-    labels = {"unlabeled_category": "label_0"} if cls is SCANVI else {}
+def _setup(adata, cls=SCVI, **kwargs):
     cls.setup_anndata(
         adata,
         batch_key="batch",
         labels_key="labels",
         continuous_covariate_keys=["cont"],
         categorical_covariate_keys=["cat", "num"],
-        **labels,
+        **kwargs,
     )
 
 
-def _trained(adata, cls=SCVI, **kwargs):
-    _setup(adata, cls)
-    model = cls(adata, n_latent=5, **kwargs)
+def _trained(adata):
+    _setup(adata)
+    model = SCVI(adata, n_latent=5)
     model.train(max_epochs=1)
     return model
 
 
-@pytest.mark.parametrize("cls", [SCVI, SCANVI])
-def test_save_and_load_pretrained_round_trip(tmp_path, cls):
+def _assert_same(a, b, path=()):
+    assert type(a) is type(b), path
+    if isinstance(a, dict):
+        assert a.keys() == b.keys(), path
+        for key in a:
+            _assert_same(a[key], b[key], (*path, key))
+    elif isinstance(a, np.ndarray):
+        assert a.dtype == b.dtype, path
+        np.testing.assert_array_equal(a, b)
+    else:
+        assert a == b, path
+
+
+def _registry(model):
+    return {k: v for k, v in model.registry_.items() if k != "_scvi_uuid"}
+
+
+@pytest.mark.parametrize(
+    ("cls", "setup_kwargs"), [(SCVI, {}), (SCANVI, {"unlabeled_category": "label_0"})]
+)
+def test_save_and_load_pretrained_round_trip(tmp_path, cls, setup_kwargs):
     raw = _adata()
     adata = raw.copy()
-    # library-size priors are weights too
-    model = _trained(adata, cls, use_observed_lib_size=False)
+    _setup(adata, cls, **setup_kwargs)
+    # a numpy int, and library-size priors, which are weights too
+    model = cls(adata, n_latent=np.int64(5), use_observed_lib_size=False)
+    model.train(max_epochs=1)
     model.save_pretrained(tmp_path / "out")
 
     saved = sorted(str(p.relative_to(tmp_path / "out")) for p in (tmp_path / "out").rglob("*"))
@@ -56,67 +77,34 @@ def test_save_and_load_pretrained_round_trip(tmp_path, cls):
     assert config["init_params"]["non_kwargs"]["n_latent"] == 5
     assert config["registry"]["model_name"] == cls.__name__
     assert config["registry"]["setup_args"]["batch_key"] == "batch"
+    assert f"{cls.__name__}.from_pretrained" in (tmp_path / "out/README.md").read_text()
 
     new = raw.copy()  # not set up: from_pretrained sets it up as the saved model was
-    loaded = cls.from_pretrained(tmp_path / "out", new)
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        loaded = cls.from_pretrained(tmp_path / "out", new)
+    assert not [w for w in record if "var_names" in str(w.message)]
     assert loaded.is_trained_
+    _assert_same(_registry(loaded), _registry(model))
     np.testing.assert_array_equal(
         loaded.get_latent_representation(new), model.get_latent_representation(adata)
     )
-    for key, value in model.module.state_dict().items():
-        torch.testing.assert_close(loaded.module.state_dict()[key], value, rtol=0, atol=0)
+    torch.testing.assert_close(
+        loaded.module.state_dict(), model.module.state_dict(), rtol=0, atol=0
+    )
 
-    # a reloaded model saves the same config
     loaded.save_pretrained(tmp_path / "again")
     assert (tmp_path / "again/config.json").read_text() == (
         tmp_path / "out/config.json"
     ).read_text()
 
 
-def _arrays(registry, path=()):
-    if isinstance(registry, dict):
-        for key, value in registry.items():
-            yield from _arrays(value, (*path, key))
-    elif isinstance(registry, np.ndarray):
-        yield path, registry
-
-
-def _at(registry, path):
-    for key in path:
-        registry = registry[key]
-    return registry
-
-
-def test_load_pretrained_without_adata(tmp_path):
-    adata = _adata()
-    # observed library sizes: without data, SCVI cannot set library-size priors
-    model = _trained(adata)
-    model.save_pretrained(tmp_path / "out")
-    loaded = SCVI.from_pretrained(tmp_path / "out")
-    assert loaded.adata is None
-    assert loaded.summary_stats.n_vars == adata.n_vars
-    arrays = dict(_arrays(model.registry_))
-    assert {path[-1] for path in arrays} >= {
-        "categorical_mapping",
-        "column_names",
-        "columns",
-        "num",
-    }
-    for path, array in arrays.items():  # the arrays come back as arrays of the same dtype
-        restored = _at(loaded.registry_, path)
-        assert isinstance(restored, np.ndarray), path
-        assert restored.dtype == array.dtype, path
-        np.testing.assert_array_equal(restored, array)
-    assert loaded.get_latent_representation(adata).shape == (adata.n_obs, 5)
-
-
-def test_from_pretrained_without_adata_refuses_a_model_that_needs_it(tmp_path):
+def test_from_pretrained_restores_obsm_column_names(tmp_path):
     adata = synthetic_iid()
     TOTALVI.setup_anndata(adata, protein_expression_obsm_key="protein_expression")
-    TOTALVI(adata).save_pretrained(tmp_path / "out")
-    with pytest.raises(ValueError, match="TOTALVI needs `adata`"):
-        TOTALVI.from_pretrained(tmp_path / "out")
-    assert TOTALVI.from_pretrained(tmp_path / "out", adata).module is not None
+    model = TOTALVI(adata)
+    model.save_pretrained(tmp_path / "out")
+    _assert_same(_registry(TOTALVI.from_pretrained(tmp_path / "out", adata)), _registry(model))
 
 
 def _minified(adata):
@@ -139,7 +127,7 @@ def test_load_pretrained_from_a_subfolder(tmp_path):
     adata = _adata()
     _setup(adata)
     SCVI(adata).save_pretrained(tmp_path / "repo/small")
-    loaded = SCVI.from_pretrained(tmp_path / "repo", subfolder="small")
+    loaded = SCVI.from_pretrained(tmp_path / "repo", adata, subfolder="small")
     assert loaded.summary_stats.n_batch == 2
 
 
@@ -149,10 +137,11 @@ def test_save_pretrained_refuses_to_overwrite_unless_asked(tmp_path):
     SCVI(adata, n_latent=5).save_pretrained(tmp_path / "out")
     with pytest.raises(FileExistsError):
         SCVI(adata, n_latent=3).save_pretrained(tmp_path / "out")
-    assert SCVI.from_pretrained(tmp_path / "out").module.n_latent == 5
-    assert not SCVI.from_pretrained(tmp_path / "out").is_trained_
+    loaded = SCVI.from_pretrained(tmp_path / "out", adata)
+    assert loaded.module.n_latent == 5
+    assert not loaded.is_trained_
     SCVI(adata, n_latent=3).save_pretrained(tmp_path / "out", overwrite=True)
-    assert SCVI.from_pretrained(tmp_path / "out").module.n_latent == 3
+    assert SCVI.from_pretrained(tmp_path / "out", adata).module.n_latent == 3
 
 
 def test_from_pretrained_refuses_another_class(tmp_path):
@@ -160,7 +149,7 @@ def test_from_pretrained_refuses_another_class(tmp_path):
     _setup(adata)
     SCVI(adata).save_pretrained(tmp_path / "out")
     with pytest.raises(ValueError, match="different class"):
-        SCANVI.from_pretrained(tmp_path / "out")
+        SCANVI.from_pretrained(tmp_path / "out", adata)
 
 
 def _pyro():
@@ -217,5 +206,14 @@ def test_save_pretrained_refuses_a_non_json_init_param(tmp_path):
     adata = _adata()
     _setup(adata)
     model = SCVI(adata, extra_encoder_kwargs={"activation_fn": torch.nn.ReLU})
-    with pytest.raises(TypeError, match="not JSON"):
+    with pytest.raises(TypeError, match="type is not JSON"):
+        model.save_pretrained(tmp_path / "out")
+
+
+def test_save_pretrained_refuses_an_array_init_param(tmp_path):
+    adata = _adata()
+    _setup(adata)
+    model = SCVI(adata)
+    model.init_params_["non_kwargs"]["indices"] = np.arange(3)  # as SysVI's pseudoinputs
+    with pytest.raises(TypeError, match="ndarray is not JSON"):
         model.save_pretrained(tmp_path / "out")

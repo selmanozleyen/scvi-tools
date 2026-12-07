@@ -16,7 +16,7 @@ to [Semantic Versioning]. The full commit history is available in the [commit lo
   {meth}`scvi.model.base.BaseModelClass.from_pretrained`, which save a model to and load it from a
   folder in the Hugging Face Hub layout without pickling: `config.json` (init parameters and
   setup registry), `module/model.safetensors` and a `README.md`. They need `modelbinder`, now in
-  the `hub` extra, and support models set up with `setup_anndata` and a torch module.
+  the `hub` extra.
 
 #### Changed
 

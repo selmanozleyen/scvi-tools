@@ -1132,7 +1132,7 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
     def from_pretrained(
         cls,
         path_or_repo_id: str | os.PathLike,
-        adata: AnnData | None = None,
+        adata: AnnData,
         *,
         subfolder: str | None = None,
         revision: str | None = None,
@@ -1147,8 +1147,6 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
             A local folder or a Hugging Face Hub repo ID (``"org/name"``).
         adata
             AnnData with the genes the model was trained on, set up here as the saved model was.
-            Without it, the model is loaded without data, for models that can be built from
-            their registry.
         subfolder
             Folder inside ``path_or_repo_id`` that holds the model.
         revision
@@ -1164,22 +1162,22 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
 
         from scvi.model.base._pretrained import ModelConfig
 
-        config, folder = ModelConfig.load_folder(
-            path_or_repo_id, revision=revision, subfolder=subfolder
-        )
+        if _get_adata_minify_type(adata) is not None:
+            raise NotImplementedError("from_pretrained loads models on full data only.")
         _, _, device = parse_device_args(
             accelerator=accelerator,
             devices=device,
             return_device="torch",
             validate_single_device=True,
         )
-        if adata is None and "registry" not in inspect.signature(cls).parameters:
-            raise ValueError(f"{cls.__name__} needs `adata` to load.")
-        if adata is not None and _get_adata_minify_type(adata) is not None:
-            raise NotImplementedError("from_pretrained loads models on full data only.")
+        config, folder = ModelConfig.load_folder(
+            path_or_repo_id, revision=revision, subfolder=subfolder
+        )
         registry = config.scvi_registry()
         x_state = registry[_FIELD_REGISTRIES_KEY][REGISTRY_KEYS.X_KEY][_STATE_REGISTRY_KEY]
-        cls._setup_from_saved_registry(adata, registry, x_state["column_names"])
+        cls._setup_from_saved_registry(
+            adata, registry, x_state[fields.LayerField.COLUMN_NAMES_KEY]
+        )
         attr_dict = {"init_params_": config.init_params, "is_trained_": config.is_trained}
         model = _initialize_model(cls, adata, registry, attr_dict, None)
         load_modules(folder, {"module": model.module})
