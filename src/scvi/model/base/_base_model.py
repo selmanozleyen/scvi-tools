@@ -1132,7 +1132,7 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
     def from_pretrained(
         cls,
         path_or_repo_id: str | os.PathLike,
-        adata: AnnData,
+        adata: AnnData | None = None,
         *,
         subfolder: str | None = None,
         revision: str | None = None,
@@ -1147,6 +1147,8 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
             A local folder or a Hugging Face Hub repo ID (``"org/name"``).
         adata
             AnnData with the genes the model was trained on, set up here as the saved model was.
+            Without it, the model is loaded without data, as with :meth:`load`, for models that
+            can be built from their registry.
         subfolder
             Folder inside ``path_or_repo_id`` that holds the model.
         revision
@@ -1162,7 +1164,9 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
 
         from scvi.model.base._pretrained import ModelConfig
 
-        if _get_adata_minify_type(adata) is not None:
+        if adata is None and "registry" not in inspect.signature(cls).parameters:
+            raise ValueError(f"{cls.__name__} needs `adata` to load.")
+        if adata is not None and _get_adata_minify_type(adata) is not None:
             raise NotImplementedError("from_pretrained loads models on full data only.")
         _, _, device = parse_device_args(
             accelerator=accelerator,
@@ -1178,7 +1182,7 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
         cls._setup_from_saved_registry(
             adata, registry, x_state[fields.LayerField.COLUMN_NAMES_KEY]
         )
-        attr_dict = {"init_params_": config.init_params, "is_trained_": config.is_trained}
+        attr_dict = {"init_params_": config.scvi_init_params(), "is_trained_": config.is_trained}
         model = _initialize_model(cls, adata, registry, attr_dict, None)
         load_modules(folder, {"module": model.module})
         model.to_device(device)

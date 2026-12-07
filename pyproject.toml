@@ -134,6 +134,8 @@ optional-dependencies.tutorials = [
 urls.Documentation = "https://docs.scvi-tools.org/"
 urls.Homepage = "https://scvi-tools.org"
 urls.Source = "https://github.com/scverse/scvi-tools"
+# modelbinder imports this to resolve `scvi.*` type ids in a config.json before scvi is imported.
+entry-points."modelbinder.components".scvi = "scvi.model.base._pretrained"
 
 [dependency-groups]
 dev = [

@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import warnings
 
 import numpy as np
@@ -7,10 +9,10 @@ import torch
 from mudata import MuData
 
 from scvi.data import synthetic_iid
-from scvi.external import GIMVI
+from scvi.external import GIMVI, SysVI
 from scvi.model import SCANVI, SCVI, TOTALVI, AmortizedLDA
 
-pytest.importorskip("modelbinder")
+ModelConfig = pytest.importorskip("scvi.model.base._pretrained").ModelConfig  # needs modelbinder
 
 
 def _adata():
@@ -41,12 +43,14 @@ def _trained(adata):
 
 
 def _assert_same(a, b, path=()):
-    assert type(a) is type(b), path
-    if isinstance(a, dict):
+    if isinstance(a, dict):  # setup builds defaultdicts
+        assert isinstance(b, dict), path
         assert a.keys() == b.keys(), path
         for key in a:
             _assert_same(a[key], b[key], (*path, key))
-    elif isinstance(a, np.ndarray):
+        return
+    assert type(a) is type(b), path
+    if isinstance(a, np.ndarray):
         assert a.dtype == b.dtype, path
         np.testing.assert_array_equal(a, b)
     else:
@@ -105,6 +109,69 @@ def test_from_pretrained_restores_obsm_column_names(tmp_path):
     model = TOTALVI(adata)
     model.save_pretrained(tmp_path / "out")
     _assert_same(_registry(TOTALVI.from_pretrained(tmp_path / "out", adata)), _registry(model))
+
+
+def test_load_pretrained_without_adata(tmp_path):
+    adata = _adata()
+    model = _trained(adata)
+    model.save_pretrained(tmp_path / "out")
+    loaded = SCVI.from_pretrained(tmp_path / "out")
+    assert loaded.adata is None
+    _assert_same(_registry(loaded), _registry(model))
+    assert loaded.get_latent_representation(adata).shape == (adata.n_obs, 5)
+
+
+def test_from_pretrained_without_adata_refuses_a_model_that_needs_it(tmp_path):
+    adata = synthetic_iid()
+    TOTALVI.setup_anndata(adata, protein_expression_obsm_key="protein_expression")
+    TOTALVI(adata).save_pretrained(tmp_path / "out")
+    with pytest.raises(ValueError, match="TOTALVI needs `adata`"):
+        TOTALVI.from_pretrained(tmp_path / "out")
+
+
+def _sysvi():
+    adata = synthetic_iid()
+    SysVI.setup_anndata(adata, batch_key="batch")
+    # the vamp prior's pseudoinput indices: an array init param, not of the default dtype
+    return adata, SysVI(adata, pseudoinputs_data_indices=np.arange(5, dtype=np.int32))
+
+
+def test_save_pretrained_keeps_array_init_params(tmp_path):
+    _, model = _sysvi()
+    model.save_pretrained(tmp_path / "out")
+    config, _ = ModelConfig.load_folder(tmp_path / "out")
+    key = "pseudoinputs_data_indices"
+    _assert_same(
+        config.scvi_init_params()["non_kwargs"][key], model.init_params_["non_kwargs"][key]
+    )
+
+
+@pytest.mark.xfail(
+    raises=RuntimeError,
+    strict=True,
+    reason="safetensors/safetensors#1052: a shared BatchNorm fails strict loading",
+)
+def test_load_pretrained_sysvi(tmp_path):
+    adata, model = _sysvi()
+    model.save_pretrained(tmp_path / "out")
+    loaded = SysVI.from_pretrained(tmp_path / "out", adata)
+    torch.testing.assert_close(
+        loaded.module.state_dict(), model.module.state_dict(), rtol=0, atol=0
+    )
+
+
+def test_modelbinder_finds_the_config_through_the_entry_point(tmp_path):
+    adata = _adata()
+    _setup(adata)
+    SCVI(adata).save_pretrained(tmp_path / "out")
+    code = (
+        "import sys; from modelbinder.pretrained import PretrainedConfig; "
+        "print(type(PretrainedConfig.load_folder(sys.argv[1])[0]).__name__)"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", code, tmp_path / "out"], capture_output=True, text=True, check=True
+    )
+    assert run.stdout.strip() == "ModelConfig"
 
 
 def _minified(adata):
@@ -210,10 +277,10 @@ def test_save_pretrained_refuses_a_non_json_init_param(tmp_path):
         model.save_pretrained(tmp_path / "out")
 
 
-def test_save_pretrained_refuses_an_array_init_param(tmp_path):
+def test_save_pretrained_refuses_a_nested_array_init_param(tmp_path):
     adata = _adata()
     _setup(adata)
     model = SCVI(adata)
-    model.init_params_["non_kwargs"]["indices"] = np.arange(3)  # as SysVI's pseudoinputs
+    model.init_params_["non_kwargs"]["extra_encoder_kwargs"] = {"indices": np.arange(3)}
     with pytest.raises(TypeError, match="ndarray is not JSON"):
         model.save_pretrained(tmp_path / "out")
