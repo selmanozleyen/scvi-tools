@@ -74,14 +74,13 @@ def test_save_and_load_pretrained_round_trip(tmp_path, cls, setup_kwargs):
     model.save_pretrained(tmp_path / "out")
 
     saved = sorted(str(p.relative_to(tmp_path / "out")) for p in (tmp_path / "out").rglob("*"))
-    assert saved == ["README.md", "config.json", "module", "module/model.safetensors"]
+    assert saved == ["config.json", "module", "module/model.safetensors"]
     config = json.loads((tmp_path / "out/config.json").read_text())
     assert config["type"] == "scvi.model"
     assert config["is_trained"] is True
     assert config["init_params"]["non_kwargs"]["n_latent"] == 5
     assert config["registry"]["model_name"] == cls.__name__
     assert config["registry"]["setup_args"]["batch_key"] == "batch"
-    assert f"{cls.__name__}.from_pretrained" in (tmp_path / "out/README.md").read_text()
 
     new = raw.copy()  # not set up: from_pretrained sets it up as the saved model was
     with warnings.catch_warnings(record=True) as record:
@@ -209,6 +208,14 @@ def test_save_pretrained_refuses_to_overwrite_unless_asked(tmp_path):
     assert not loaded.is_trained_
     SCVI(adata, n_latent=3).save_pretrained(tmp_path / "out", overwrite=True)
     assert SCVI.from_pretrained(tmp_path / "out", adata).module.n_latent == 3
+
+
+def test_from_pretrained_points_a_saved_model_to_load(tmp_path):
+    adata = _adata()
+    _setup(adata)
+    SCVI(adata).save(tmp_path / "out")
+    with pytest.raises(FileNotFoundError, match="loads with load"):
+        SCVI.from_pretrained(tmp_path / "out", adata)
 
 
 def test_from_pretrained_refuses_another_class(tmp_path):

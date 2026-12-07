@@ -10,7 +10,6 @@ from modelbinder.registry import component
 
 from scvi.data._constants import (
     _FIELD_REGISTRIES_KEY,
-    _MODEL_NAME_KEY,
     _SCVI_UUID_KEY,
     _STATE_REGISTRY_KEY,
 )
@@ -98,12 +97,3 @@ class ModelConfig(PretrainedConfig):
             if _MAPPINGS in state:
                 state[_MAPPINGS] = {k: _as_array(v) for k, v in state[_MAPPINGS].items()}
         return registry
-
-    def generate_model_card(self) -> str:
-        """The folder's ``README.md``: an scvi-tools model and how to load it."""
-        name = self.registry[_MODEL_NAME_KEY]
-        return (
-            f"---\nlibrary_name: scvi-tools\ntags:\n- {name}\n---\n\n"
-            f"An scvi-tools `{name}` model. Load with `{name}.from_pretrained(repo_id, adata)`, "
-            "adding `subfolder=` for a model in a subfolder.\n"
-        )

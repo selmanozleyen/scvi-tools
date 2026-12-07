@@ -1090,15 +1090,16 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
         return model
 
     @dependencies("modelbinder")
-    def save_pretrained(self, path: str | os.PathLike, *, overwrite: bool = False) -> None:
+    def save_pretrained(
+        self, path: str | os.PathLike, *, overwrite: bool = False, save_anndata: bool = False
+    ) -> None:
         """Save the model to a folder in the Hugging Face Hub layout.
 
         The folder holds ``config.json`` (the model's init parameters, ``setup_anndata``
-        registry and whether it is trained), ``module/model.safetensors`` (the module's weights)
-        and a ``README.md``. Nothing is pickled. Other attributes, such as the training history
-        and data splits, are not saved. Upload the folder with
-        :meth:`huggingface_hub.HfApi.upload_folder` and load it with :meth:`from_pretrained`.
-        :class:`scvi.hub.HubModel` uploads the pickled files of :meth:`save` instead.
+        registry and whether it is trained) and ``module/model.safetensors`` (the module's
+        weights). Nothing is pickled. Other attributes, such as the training history and data
+        splits, are not saved. Load it with :meth:`from_pretrained`, or wrap it in a
+        :class:`scvi.hub.HubModel` to add a model card and upload it.
 
         Parameters
         ----------
@@ -1106,6 +1107,8 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
             Folder to save to.
         overwrite
             Overwrite a model already saved in ``path``.
+        save_anndata
+            Also save the model's AnnData, as ``adata.h5ad``.
         """
         from scvi.model.base._pretrained import ModelConfig
         from scvi.module.base import PyroBaseModuleClass
@@ -1125,6 +1128,8 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
         ModelConfig.from_model(self).save_folder(
             path, {"module": self.module}, overwrite=overwrite
         )
+        if save_anndata:
+            self.adata.write_h5ad(os.path.join(path, SAVE_KEYS.ADATA_FNAME))
 
     @classmethod
     @dependencies("modelbinder")
@@ -1174,9 +1179,14 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
             return_device="torch",
             validate_single_device=True,
         )
-        config, folder = ModelConfig.load_folder(
-            path_or_repo_id, revision=revision, subfolder=subfolder
-        )
+        try:
+            config, folder = ModelConfig.load_folder(
+                path_or_repo_id, revision=revision, subfolder=subfolder
+            )
+        except FileNotFoundError as e:
+            raise FileNotFoundError(
+                f"{e} A model saved with save loads with load, or HubModel on the Hub."
+            ) from e
         registry = config.scvi_registry()
         x_state = registry[_FIELD_REGISTRIES_KEY][REGISTRY_KEYS.X_KEY][_STATE_REGISTRY_KEY]
         cls._setup_from_saved_registry(

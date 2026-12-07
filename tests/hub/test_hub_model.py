@@ -1,8 +1,11 @@
 import importlib
 import json
 import os
+import shutil
 import tempfile
 from dataclasses import asdict
+from fnmatch import fnmatch
+from pathlib import Path
 
 import anndata
 import numpy as np
@@ -263,6 +266,38 @@ def test_hub_model_save(save_anndata: bool, save_path: str):
         hub_model.save(overwrite=False)
 
     hub_model.save(overwrite=True)
+
+
+def test_hub_model_from_save_pretrained(save_path: str, monkeypatch):
+    pytest.importorskip("modelbinder")
+    from huggingface_hub import ModelCard
+
+    model = prep_model()
+    local_dir = os.path.join(save_path, "pretrained")
+    model.save_pretrained(local_dir, overwrite=True, save_anndata=True)
+    metadata = HubMetadata.from_dir(local_dir, anndata_version=anndata.__version__)
+    assert metadata.model_cls_name == "SCVI"
+    card = HubModelCardHelper.from_dir(
+        local_dir, license_info="cc-by-4.0", anndata_version=anndata.__version__
+    )
+    HubModel(local_dir, metadata=metadata, model_card=card).save(overwrite=True)
+
+    def snapshot_download(repo_id, allow_patterns, **kwargs):  # serves only the files asked for
+        out = Path(tempfile.mkdtemp())
+        for file in Path(local_dir).rglob("*"):
+            name = file.relative_to(local_dir).as_posix()
+            if file.is_file() and any(fnmatch(name, pattern) for pattern in allow_patterns):
+                (out / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(file, out / name)
+        return str(out)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    monkeypatch.setattr(ModelCard, "load", lambda repo_id: card.model_card)
+    pulled = HubModel.pull_from_huggingface_hub("org/name", revision="main")
+    assert os.path.isfile(os.path.join(pulled.local_dir, "adata.h5ad"))
+    np.testing.assert_array_equal(
+        pulled.model.get_latent_representation(), model.get_latent_representation()
+    )
 
 
 def test_prep_scvi_hub_model(save_path: str) -> HubModel:
