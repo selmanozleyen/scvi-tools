@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import copy
 import inspect
 import logging
 import os
@@ -1094,10 +1093,12 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
     def save_pretrained(self, path: str | os.PathLike, *, overwrite: bool = False) -> None:
         """Save the model to a folder in the Hugging Face Hub layout.
 
-        The folder holds ``config.json`` (the model's init parameters and ``setup_anndata``
-        registry), ``module/model.safetensors`` (the module's weights) and a ``README.md``.
-        Nothing is pickled. Upload it with :meth:`huggingface_hub.HfApi.upload_folder` and load it
-        with :meth:`from_pretrained`. The training history and data splits are not saved.
+        The folder holds ``config.json`` (the model's init parameters, ``setup_anndata``
+        registry and whether it is trained), ``module/model.safetensors`` (the module's weights)
+        and a ``README.md``. Nothing is pickled. Other attributes, such as the training history
+        and data splits, are not saved. Upload the folder with
+        :meth:`huggingface_hub.HfApi.upload_folder` and load it with :meth:`from_pretrained`.
+        :class:`scvi.hub.HubModel` uploads the pickled files of :meth:`save` instead.
 
         Parameters
         ----------
@@ -1109,11 +1110,15 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
         from scvi.model.base._pretrained import ModelConfig
         from scvi.module.base import PyroBaseModuleClass
 
-        method_name = self.registry.get(_SETUP_METHOD_NAME, "setup_anndata")
-        if method_name != "setup_anndata" or isinstance(self.module, PyroBaseModuleClass):
+        if (
+            self.registry.get(_SETUP_METHOD_NAME, "setup_anndata") != "setup_anndata"
+            or not isinstance(self.module, torch.nn.Module)
+            or isinstance(self.module, PyroBaseModuleClass)  # its weights are in pyro's store
+            or getattr(self, "minified_data_type", None) is not None
+        ):
             raise NotImplementedError(
-                f"save_pretrained supports models set up with setup_anndata and a torch module; "
-                f"use save for this {type(self).__name__}."
+                "save_pretrained supports models set up with setup_anndata, on full data, with a "
+                f"torch module; use save for this {type(self).__name__}."
             )
         ModelConfig.from_model(self).save_folder(
             path, {"module": self.module}, overwrite=overwrite
@@ -1140,7 +1145,8 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
             A local folder or a Hugging Face Hub repo ID (``"org/name"``).
         adata
             AnnData with the genes the model was trained on, set up here as the saved model was.
-            Without it, the model is loaded without data.
+            Without it, the model is loaded without data, as :meth:`load` with ``adata=False``
+            does; models that need data to build, such as :class:`~scvi.model.SCANVI`, fail.
         subfolder
             Folder inside ``path_or_repo_id`` that holds the model.
         revision
@@ -1165,18 +1171,17 @@ class BaseModelClass(metaclass=BaseModelMetaClass):
             return_device="torch",
             validate_single_device=True,
         )
-        registry = copy.deepcopy(config.registry)
-        var_names = registry[_FIELD_REGISTRIES_KEY]["X"][_STATE_REGISTRY_KEY]["column_names"]
-        cls._setup_from_saved_registry(adata, registry, np.asarray(var_names))
-        attr_dict = {
-            "init_params_": copy.deepcopy(config.init_params),
-            "is_trained_": config.is_trained,
-        }
+        registry = config.scvi_registry()
+        x_state = registry[_FIELD_REGISTRIES_KEY][REGISTRY_KEYS.X_KEY][_STATE_REGISTRY_KEY]
+        cls._setup_from_saved_registry(adata, registry, x_state["column_names"])
+        attr_dict = {"init_params_": config.init_params, "is_trained_": config.is_trained}
         model = _initialize_model(cls, adata, registry, attr_dict, None)
         model.module.on_load(model)
         load_modules(folder, {"module": model.module})
         model.to_device(device)
         model.module.eval()
+        if adata:
+            model._validate_anndata(adata)
         return model
 
     @classmethod
