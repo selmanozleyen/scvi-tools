@@ -1,5 +1,6 @@
 """The ``config.json`` of :meth:`~scvi.model.base.BaseModelClass.save_pretrained`."""
 
+import copy
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -7,13 +8,28 @@ import numpy as np
 from modelbinder.pretrained import PretrainedConfig
 from modelbinder.registry import component
 
-from scvi.data._constants import _SCVI_UUID_KEY
+from scvi.data._constants import (
+    _FIELD_REGISTRIES_KEY,
+    _MODEL_NAME_KEY,
+    _SCVI_UUID_KEY,
+    _STATE_REGISTRY_KEY,
+)
+from scvi.data.fields import (
+    CategoricalJointObsField,
+    CategoricalObsField,
+    LayerField,
+    NumericalJointObsField,
+)
 
 if TYPE_CHECKING:
     from scvi.model.base import BaseModelClass
 
 # the state-registry entries that the data fields keep as numpy arrays
-_ARRAY_KEYS = ("categorical_mapping", "column_names", "columns")
+_ARRAY_KEYS = (
+    CategoricalObsField.CATEGORICAL_MAPPING_KEY,
+    LayerField.COLUMN_NAMES_KEY,
+    NumericalJointObsField.COLUMNS_KEY,
+)
 
 
 def _to_json(value: Any) -> Any:
@@ -53,19 +69,20 @@ class ModelConfig(PretrainedConfig):
 
     def scvi_registry(self) -> dict:
         """The registry as the model keeps it, its arrays restored."""
-        registry = json.loads(json.dumps(self.registry))
-        for field in registry["field_registries"].values():
-            state = field["state_registry"]
+        registry = copy.deepcopy(self.registry)
+        mappings = CategoricalJointObsField.MAPPINGS_KEY
+        for field in registry[_FIELD_REGISTRIES_KEY].values():
+            state = field[_STATE_REGISTRY_KEY]
             for key in _ARRAY_KEYS:
                 if key in state:
                     state[key] = _as_array(state[key])
-            if "mappings" in state:
-                state["mappings"] = {k: _as_array(v) for k, v in state["mappings"].items()}
+            if mappings in state:
+                state[mappings] = {k: _as_array(v) for k, v in state[mappings].items()}
         return registry
 
     def generate_model_card(self) -> str:
         """The folder's ``README.md``: an scvi-tools model and how to load it."""
-        name = self.registry["model_name"]
+        name = self.registry[_MODEL_NAME_KEY]
         return (
             f"---\nlibrary_name: scvi-tools\ntags:\n- {name}\n---\n\n"
             f"An scvi-tools `{name}` model. Load with `{name}.from_pretrained(repo_id, adata)`, "

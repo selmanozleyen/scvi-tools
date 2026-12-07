@@ -3,9 +3,11 @@ import json
 import numpy as np
 import pytest
 import torch
+from mudata import MuData
 
 from scvi.data import synthetic_iid
-from scvi.model import SCANVI, SCVI, AmortizedLDA
+from scvi.external import GIMVI
+from scvi.model import SCANVI, SCVI, TOTALVI, AmortizedLDA
 
 pytest.importorskip("modelbinder")
 
@@ -15,6 +17,7 @@ def _adata():
     rng = np.random.default_rng(0)
     adata.obs["cont"] = rng.random(adata.n_obs)
     adata.obs["cat"] = rng.choice(["x", "y"], adata.n_obs)
+    adata.obs["num"] = rng.choice([3, 7], adata.n_obs)  # its categories are ints, not strings
     return adata
 
 
@@ -25,7 +28,7 @@ def _setup(adata, cls=SCVI):
         batch_key="batch",
         labels_key="labels",
         continuous_covariate_keys=["cont"],
-        categorical_covariate_keys=["cat"],
+        categorical_covariate_keys=["cat", "num"],
         **labels,
     )
 
@@ -70,17 +73,66 @@ def test_save_and_load_pretrained_round_trip(tmp_path, cls):
     ).read_text()
 
 
+def _arrays(registry, path=()):
+    if isinstance(registry, dict):
+        for key, value in registry.items():
+            yield from _arrays(value, (*path, key))
+    elif isinstance(registry, np.ndarray):
+        yield path, registry
+
+
+def _at(registry, path):
+    for key in path:
+        registry = registry[key]
+    return registry
+
+
 def test_load_pretrained_without_adata(tmp_path):
     adata = _adata()
     # observed library sizes: without data, SCVI cannot set library-size priors
-    _trained(adata).save_pretrained(tmp_path / "out")
+    model = _trained(adata)
+    model.save_pretrained(tmp_path / "out")
     loaded = SCVI.from_pretrained(tmp_path / "out")
     assert loaded.adata is None
     assert loaded.summary_stats.n_vars == adata.n_vars
-    np.testing.assert_array_equal(loaded.get_var_names(), adata.var_names.to_numpy())
-    batches = loaded.registry["field_registries"]["batch"]["state_registry"]["categorical_mapping"]
-    assert isinstance(batches, np.ndarray)
+    arrays = dict(_arrays(model.registry_))
+    assert {path[-1] for path in arrays} >= {
+        "categorical_mapping",
+        "column_names",
+        "columns",
+        "num",
+    }
+    for path, array in arrays.items():  # the arrays come back as arrays of the same dtype
+        restored = _at(loaded.registry_, path)
+        assert isinstance(restored, np.ndarray), path
+        assert restored.dtype == array.dtype, path
+        np.testing.assert_array_equal(restored, array)
     assert loaded.get_latent_representation(adata).shape == (adata.n_obs, 5)
+
+
+def test_from_pretrained_without_adata_refuses_a_model_that_needs_it(tmp_path):
+    adata = synthetic_iid()
+    TOTALVI.setup_anndata(adata, protein_expression_obsm_key="protein_expression")
+    TOTALVI(adata).save_pretrained(tmp_path / "out")
+    with pytest.raises(ValueError, match="TOTALVI needs `adata`"):
+        TOTALVI.from_pretrained(tmp_path / "out")
+    assert TOTALVI.from_pretrained(tmp_path / "out", adata).module is not None
+
+
+def _minified(adata):
+    model = _trained(adata)
+    qzm, qzv = model.get_latent_representation(give_mean=False, return_dist=True)
+    adata.obsm["X_latent_qzm"], adata.obsm["X_latent_qzv"] = qzm, qzv
+    model.minify_adata()
+    return model
+
+
+def test_from_pretrained_refuses_minified_data(tmp_path):
+    adata = _adata()
+    _trained(adata.copy()).save_pretrained(tmp_path / "out")
+    minified = _minified(adata).adata  # minify_adata gives the model a new AnnData
+    with pytest.raises(NotImplementedError, match="full data"):
+        SCVI.from_pretrained(tmp_path / "out", minified)
 
 
 def test_load_pretrained_from_a_subfolder(tmp_path):
@@ -111,11 +163,43 @@ def test_from_pretrained_refuses_another_class(tmp_path):
         SCANVI.from_pretrained(tmp_path / "out")
 
 
-def test_save_pretrained_refuses_a_pyro_model(tmp_path):
+def _pyro():
     adata = _adata()
     AmortizedLDA.setup_anndata(adata)
+    return AmortizedLDA(adata, n_topics=3)
+
+
+def _gimvi():
+    seq, spatial = synthetic_iid(), synthetic_iid()
+    GIMVI.setup_anndata(seq, batch_key="batch")
+    GIMVI.setup_anndata(spatial, batch_key="batch")
+    return GIMVI(seq, spatial)
+
+
+def _mudata():
+    protein = synthetic_iid()
+    protein.var_names = protein.uns["protein_names"]
+    mdata = MuData({"rna": synthetic_iid(), "protein": protein})
+    TOTALVI.setup_mudata(mdata, modalities={"rna_layer": "rna", "protein_layer": "protein"})
+    return TOTALVI(mdata)
+
+
+def _not_torch():
+    adata = _adata()
+    _setup(adata)
+    model = SCVI(adata)
+    model.module = object()
+    return model
+
+
+@pytest.mark.parametrize(
+    "make",
+    [_pyro, _gimvi, _mudata, _not_torch, lambda: _minified(_adata())],
+    ids=["pyro", "two-anndata", "mudata", "not-torch", "minified"],
+)
+def test_save_pretrained_refuses_unsupported_models(tmp_path, make):
     with pytest.raises(NotImplementedError, match="use save"):
-        AmortizedLDA(adata, n_topics=3).save_pretrained(tmp_path / "out")
+        make().save_pretrained(tmp_path / "out")
     assert not (tmp_path / "out").exists()
 
 
